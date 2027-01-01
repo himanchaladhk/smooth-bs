@@ -46,7 +46,7 @@ jobs:
           git fetch --no-tags upstream "+refs/tags/v*:refs/upstream-tags/*"
           latest() { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1; }
           upstream=$(git for-each-ref refs/upstream-tags --format='%(refname:strip=2)' | sed 's/^v//' | latest)
-          fork=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' | sed 's/^v//' | latest)
+          fork=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null | sed 's/^v//' | latest || true)
           fork=${fork:-0.0.0}
           echo "upstream newest: $upstream | fork newest release: $fork"
           {
@@ -64,7 +64,7 @@ jobs:
           ver="${{ steps.check.outputs.version }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b sync "refs/upstream-tags/v$ver"
+          git checkout -b sync "refs/upstream-tags/$ver"
           for c in $(git rev-list --reverse origin/bs-release ^HEAD); do
             echo "applying $c"
             git cherry-pick "$c" || { echo "::error::patch conflicts with upstream v$ver; nothing was published"; exit 1; }
