@@ -1,0 +1,131 @@
+name: sync-upstream
+
+# Keeps himanchaladhk/smooth-bs releases following upstream Smooth releases:
+# when fursonek/smooth publishes a new version tag, the Bikram Sambat commits
+# from bs-release are re-applied onto it, built, and published here. Copies of
+# Smooth built from bs-release look for updates in this repository, so they
+# receive those releases through the built-in updater.
+#
+# A failed run changes nothing that is installed: releases are only published
+# after the patch applies cleanly and the tests pass.
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only check and apply the patch; publish nothing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+      version: ${{ steps.check.outputs.version }}
+      commit: ${{ steps.pick.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bs-release
+          fetch-depth: 0
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git remote add upstream https://github.com/fursonek/smooth.git
+          git fetch --no-tags upstream "+refs/tags/v*:refs/upstream-tags/*"
+          latest() { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1; }
+          upstream=$(git for-each-ref refs/upstream-tags --format='%(refname:strip=2)' | sed 's/^v//' | latest)
+          fork=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' | sed 's/^v//' | latest)
+          fork=${fork:-0.0.0}
+          echo "upstream newest: $upstream | fork newest release: $fork"
+          {
+            echo "version=$upstream"
+            if [ "$(printf '%s\n%s\n' "$fork" "$upstream" | sort -V | tail -1)" = "$upstream" ] && [ "$fork" != "$upstream" ]; then
+              echo "proceed=true"
+            else
+              echo "proceed=false"
+              echo "Nothing to do: the fork is already at $fork." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          } >> "$GITHUB_OUTPUT"
+      - if: steps.check.outputs.proceed == 'true'
+        id: pick
+        run: |
+          ver="${{ steps.check.outputs.version }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b sync "refs/upstream-tags/v$ver"
+          for c in $(git rev-list --reverse origin/bs-release ^HEAD); do
+            echo "applying $c"
+            git cherry-pick "$c" || { echo "::error::patch conflicts with upstream v$ver; nothing was published"; exit 1; }
+          done
+          grep -q 'pub const REPO: &str = "himanchaladhk/smooth-bs";' crates/core/src/release.rs
+          grep -q 'BikramSambat' crates/core/src/config.rs
+          grep -qx "version = \"$ver\"" Cargo.toml
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            echo "dry run: would publish v$ver from $(git rev-parse HEAD)"
+            exit 0
+          fi
+          # The token push below deliberately does not start other workflows:
+          # the build and publish jobs of this run do the rest.
+          git push --force-with-lease origin HEAD:bs-release
+          git tag -f "v$ver" HEAD
+          git push -f origin "v$ver"
+  build:
+    needs: sync
+    if: needs.sync.outputs.proceed == 'true' && inputs.dry_run != true
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.commit }}
+          fetch-depth: 1
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p smooth-shell
+      - run: mkdir out && cp target/release/smooth.exe out/smooth.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-smooth.exe
+          path: out
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VER: ${{ needs.sync.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.commit }}
+          fetch-depth: 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-smooth.exe
+          path: out
+      - name: Release notes from the changelog of the synced version
+        run: |
+          awk -v v="$VER" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || echo "Smooth $VER, with the Bikram Sambat calendar added and no other changes." > notes.md
+          printf '\nIncludes the Bikram Sambat calendar (himanchaladhk/smooth-bs, synced from upstream v%s).\n' "$VER" >> notes.md
+      - run: |
+          if gh release view "v$VER" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "v$VER" out/smooth.exe --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "v$VER" out/smooth.exe --verify-tag --repo "$GITHUB_REPOSITORY" --title "Smooth $VER (Bikram Sambat)" --notes-file notes.md
+          fi
