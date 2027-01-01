@@ -104,7 +104,7 @@ jobs:
           path: out
           if-no-files-found: error
   publish:
-    needs: build
+    needs: [sync, build]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
