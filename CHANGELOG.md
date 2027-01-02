@@ -3,6 +3,10 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.5
+
+- Fork release based on upstream 0.7.2, with the Bikram Sambat calendar added and no other changes.
+
 ## 0.7.2
 
 Only repairs this time, more than 160 of them, and most were sent in by you.
