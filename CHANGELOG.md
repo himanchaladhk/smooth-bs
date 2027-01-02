@@ -3,6 +3,10 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.2
+
+- Fixed Bikram Sambat months with 32 days (such as Ashadh) falling back to the Gregorian month in the calendar view.
+
 ## 0.7.1
 
 ### Fixed
