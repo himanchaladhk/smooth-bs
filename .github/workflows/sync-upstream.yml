@@ -1,13 +1,13 @@
 name: sync-upstream
 
-# Keeps himanchaladhk/smooth-bs releases following upstream Smooth releases:
-# when fursonek/smooth publishes a new version tag, the Bikram Sambat commits
-# from bs-release are re-applied onto it, built, and published here. Copies of
-# Smooth built from bs-release look for updates in this repository, so they
-# receive those releases through the built-in updater.
-#
-# A failed run changes nothing that is installed: releases are only published
-# after the patch applies cleanly and the tests pass.
+# Keeps himanchaladhk/smooth-bs releases following upstream Smooth releases.
+# When upstream publishes a new version tag that bs-release does not yet
+# contain, the Bikram Sambat commits are re-applied onto that tag (commits
+# whose subject starts with "Bump fork version" are skipped: the publish
+# version is recomputed here as the upstream version, or the fork's latest
+# release version with its patch number raised when that is higher, so the
+# updater in installed copies always sees a newer version).
+# A failed run publishes nothing; installed copies keep working as they are.
 
 on:
   schedule:
@@ -32,6 +32,7 @@ jobs:
     outputs:
       proceed: ${{ steps.check.outputs.proceed }}
       version: ${{ steps.check.outputs.version }}
+      upstream: ${{ steps.check.outputs.upstream }}
       commit: ${{ steps.pick.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
@@ -43,45 +44,90 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git remote add upstream https://github.com/fursonek/smooth.git
-          git fetch --no-tags upstream "+refs/tags/v*:refs/upstream-tags/*"
+          git fetch --no-tags upstream "+refs/tags/*:refs/upstream-tags/*"
           latest() { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1; }
           upstream=$(git for-each-ref refs/upstream-tags --format='%(refname:strip=2)' | sed 's/^v//' | latest)
           fork=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null | sed 's/^v//' | latest || true)
           fork=${fork:-0.0.0}
-          echo "upstream newest: $upstream | fork newest release: $fork"
+          publish=$upstream
+          if [ "$(printf '%s\n%s\n' "$fork" "$upstream" | sort -V | tail -1)" != "$upstream" ]; then
+            publish=$(printf '%s' "$fork" | awk -F. -v OFS=. '{ $3++; print }')
+          fi
+          echo "upstream newest: $upstream | fork newest release: $fork | publish version: $publish"
           {
-            echo "version=$upstream"
-            if [ "$(printf '%s\n%s\n' "$fork" "$upstream" | sort -V | tail -1)" = "$upstream" ] && [ "$fork" != "$upstream" ]; then
-              echo "proceed=true"
-            else
+            echo "upstream=$upstream"
+            echo "version=$publish"
+            if git merge-base --is-ancestor "refs/upstream-tags/v$upstream" origin/bs-release; then
               echo "proceed=false"
-              echo "Nothing to do: the fork is already at $fork." >> "$GITHUB_STEP_SUMMARY"
+              echo "bs-release already contains upstream v$upstream." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "proceed=true"
             fi
           } >> "$GITHUB_OUTPUT"
       - if: steps.check.outputs.proceed == 'true'
         id: pick
+        env:
+          UPSTREAM_VERSION: ${{ steps.check.outputs.upstream }}
+          PUBLISH_VERSION: ${{ steps.check.outputs.version }}
         run: |
-          ver="${{ steps.check.outputs.version }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b sync "refs/upstream-tags/$ver"
-          for c in $(git rev-list --reverse origin/bs-release ^HEAD); do
-            echo "applying $c"
-            git cherry-pick "$c" || { echo "::error::patch conflicts with upstream v$ver; nothing was published"; exit 1; }
+          git checkout -b sync "refs/upstream-tags/v$UPSTREAM_VERSION"
+          git log --reverse --format='%H %s' "refs/upstream-tags/v$UPSTREAM_VERSION..origin/bs-release" | while IFS= read -r line; do
+            sha=${line%% *}
+            subject=${line#* }
+            case "$subject" in
+              "Bump fork version"*) echo "skip $sha $subject" ;;
+              *) echo "applying $sha $subject"
+                 git cherry-pick "$sha" || { echo "::error::patch conflicts with upstream v$UPSTREAM_VERSION; nothing was published"; exit 1; } ;;
+            esac
           done
           grep -q 'pub const REPO: &str = "himanchaladhk/smooth-bs";' crates/core/src/release.rs
           grep -q 'BikramSambat' crates/core/src/config.rs
-          grep -qx "version = \"$ver\"" Cargo.toml
+          grep -Fq '(28..=32)' crates/core/src/calendars.rs
+          python3 - <<'PY'
+          import os, re, pathlib
+          upstream = os.environ["UPSTREAM_VERSION"]
+          publish = os.environ["PUBLISH_VERSION"]
+          note = f"- Fork release based on upstream {upstream}, with the Bikram Sambat calendar added and no other changes.\n"
+          ch = pathlib.Path("CHANGELOG.md")
+          t = ch.read_text()
+          if publish != upstream:
+              cargo = pathlib.Path("Cargo.toml")
+              c = cargo.read_text()
+              assert f'version = "{upstream}"' in c
+              cargo.write_text(c.replace(f'version = "{upstream}"', f'version = "{publish}"', 1))
+              lock = pathlib.Path("Cargo.lock")
+              out, cur = [], None
+              for line in lock.read_text().splitlines():
+                  m = re.match(r'name = "(smooth-[^"]+)"', line)
+                  if m:
+                      cur = m.group(1)
+                  if cur and line == f'version = "{upstream}"':
+                      line = f'version = "{publish}"'
+                      cur = None
+                  out.append(line)
+              lock.write_text("\n".join(out) + "\n")
+              assert f"## {upstream}\n" in t
+              t = t.replace(f"## {upstream}\n", f"## {publish}\n\n{note}\n", 1)
+          else:
+              assert f"## {upstream}\n" in t
+              t = t.replace(f"## {upstream}\n", f"## {upstream}\n\n{note}\n", 1)
+          ch.write_text(t)
+          PY
+          git add Cargo.toml Cargo.lock CHANGELOG.md
+          if ! git diff --cached --quiet; then
+            git commit -m "Bump fork version to $PUBLISH_VERSION"
+          fi
+          grep -qx "version = \"$PUBLISH_VERSION\"" Cargo.toml
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           if [ "${{ inputs.dry_run }}" = "true" ]; then
-            echo "dry run: would publish v$ver from $(git rev-parse HEAD)"
+            echo "dry run: would publish v$PUBLISH_VERSION from $(git rev-parse HEAD)"
             exit 0
           fi
-          # The token push below deliberately does not start other workflows:
-          # the build and publish jobs of this run do the rest.
           git push --force-with-lease origin HEAD:bs-release
-          git tag -f "v$ver" HEAD
-          git push -f origin "v$ver"
+          git tag -f "v$PUBLISH_VERSION" HEAD
+          git push -f origin "v$PUBLISH_VERSION"
   build:
     needs: sync
     if: needs.sync.outputs.proceed == 'true' && inputs.dry_run != true
@@ -122,7 +168,7 @@ jobs:
         run: |
           awk -v v="$VER" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md || echo "Smooth $VER, with the Bikram Sambat calendar added and no other changes." > notes.md
-          printf '\nIncludes the Bikram Sambat calendar (himanchaladhk/smooth-bs, synced from upstream v%s).\n' "$VER" >> notes.md
+          printf '\nIncludes the Bikram Sambat calendar (himanchaladhk/smooth-bs, synced from upstream).\n' "$VER" >> notes.md
       - run: |
           if gh release view "v$VER" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "v$VER" out/smooth.exe --repo "$GITHUB_REPOSITORY" --clobber
